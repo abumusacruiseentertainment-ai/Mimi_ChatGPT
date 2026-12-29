@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'node:fs';
 import { db, creditCosts, logActivity, providerConfig } from './config.js';
 import { chargeUser, refundUser } from './credits.js';
 import { ProviderError, chatComplete, chatStream, chunkText, llmConfig, needsStagedProcessing, runStaged } from './ai.js';
@@ -101,7 +102,7 @@ function visionContent(text, images) {
   if (!images.length) return text;
   const content = [{ type: 'text', text }];
   for (const img of images) {
-    const b64 = Buffer.from(require('node:fs').readFileSync(img.path)).toString('base64');
+    const b64 = fs.readFileSync(img.path).toString('base64');
     content.push({ type: 'image_url', image_url: { url: `data:${img.mime || 'image/png'};base64,${b64}` } });
   }
   return content;
@@ -156,7 +157,7 @@ async function streamReply({ req, res, convo, userMessage, corpus, attachments, 
   if (staged) {
     // High-capacity path: analyse segments, consolidate, then synthesise.
     const segments = chunkText(userText, Number(db.setting('llm.chunkChars', 48000)));
-    if (inlineJob) inlineJob.update({ 'meta.totalSegments': segments.length, meta: { ...(inlineJob.job.meta || {}), totalSegments: segments.length } });
+    if (inlineJob) inlineJob.update({ meta: { ...(inlineJob.job.meta || {}), totalSegments: segments.length } });
     sseSend(res, 'stage', { stage: 'segment', label: `Processing ${segments.length} segments from ${countWords(userText)} words` });
     const instruction = userMessage.content.slice(0, 20000);
     const cache = (inlineJob?.job?.meta?.cache) || {};
@@ -390,10 +391,6 @@ export function chatRouter() {
 
       /* --- normal new message --- */
       const isFirst = conversationMessages(convo.id).length === 0;
-      const userCreditsEstimate = (() => {
-        const ctxWords = countWords(content);
-        return ctxWords > Number(db.setting('llm.stageWordThreshold', 6000)) ? 999 : 0;
-      })();
       // Charge the base cost up-front; staged segments are charged before the job starts.
       const ctx = await gatherAttachmentContext(req.user, attachmentIds);
       const corpus = { text: ctx.texts.join('\n\n'), images: ctx.images };
