@@ -1,5 +1,5 @@
 import { db, logActivity } from './config.js';
-import { refundUser } from './credits.js';
+import { chargeUser, refundUser } from './credits.js';
 import { HttpError, id, now } from './util.js';
 
 const handlers = new Map();
@@ -42,33 +42,45 @@ export function publicJob(job) {
   };
 }
 
-export function createJob({ userId, kind, title, words = 0, files = 0, totalBytes = 0, meta = {}, charge = null }) {
+const BUCKET_BY_KIND = {
+  image: 'creative', video_edit: 'creative', video_generate: 'creative', builder: 'creative',
+  chat: 'chat', document: 'chat', research: 'chat',
+};
+
+export function createJob(user, kind, title, amount = 0, extra = {}) {
   if (!handlers.has(kind)) throw new HttpError(400, 'unknown_job_kind', `Unsupported job type: ${kind}`);
+  const bucket = extra.bucket || BUCKET_BY_KIND[kind] || 'chat';
+  const cost = Math.max(0, Math.round(Number(amount) || 0));
+  if (cost > 0) {
+    // Credits are charged up-front; the runner refunds automatically if the job fails.
+    chargeUser(user, bucket, cost, `${title} (${kind})`);
+  }
   const job = {
     id: id('job_'),
-    userId,
+    userId: user.id,
     kind,
     title,
     status: 'queued',
     stage: 'Queued',
     progress: 0,
-    words,
-    files,
-    totalBytes,
+    words: Number(extra.words) || 0,
+    files: Number(extra.files) || 0,
+    totalBytes: Number(extra.totalBytes) || 0,
     etaSeconds: null,
     steps: [{ at: now(), title: 'Queued', status: 'completed' }],
     error: null,
     result: null,
-    meta,
-    charge,
+    payload: extra.payload || {},
+    meta: extra.meta || {},
+    charge: cost > 0 ? { amount: cost, bucket, refunded: false } : null,
     createdAt: now(),
     updatedAt: now(),
   };
   db.insert('jobs', job);
   queue.push(job.id);
-  logActivity(userId, kind, `Queued ${kind}: ${title}`);
+  logActivity(user.id, kind, `Queued ${kind}: ${title}`);
   pump();
-  return job;
+  return publicJob(job);
 }
 
 function ctxFor(job) {
@@ -84,10 +96,14 @@ function ctxFor(job) {
       job.etaSeconds = clamped > 4 && clamped < 100 ? Math.round((elapsed / clamped) * (100 - clamped)) : null;
       db.update('jobs', job.id, { progress: job.progress, stage: job.stage, etaSeconds: job.etaSeconds, updatedAt: job.updatedAt });
     },
-    stage(name) {
-      job.stage = name;
+    stage(name, label, pct) {
+      const text = label || name;
+      job.stage = text;
+      if (pct !== undefined && pct !== null) {
+        job.progress = Math.max(0, Math.min(100, Math.round(pct)));
+      }
       job.updatedAt = now();
-      db.update('jobs', job.id, { stage: name, updatedAt: job.updatedAt });
+      db.update('jobs', job.id, { stage: text, progress: job.progress, updatedAt: job.updatedAt });
     },
     step(title, status = 'completed', detail = '') {
       job.steps = job.steps || [];
@@ -101,7 +117,10 @@ function ctxFor(job) {
       db.update('jobs', job.id, { meta: job.meta });
     },
     meta() { return job.meta || (job.meta = {}); },
-    chargeCredits: chargeUserForJob,
+    chargeCredits(amount, reason) {
+      const owner = db.get('users', job.userId);
+      if (owner) chargeUser(owner, job.charge?.bucket || 'chat', amount, reason || job.title);
+    },
   };
 }
 
